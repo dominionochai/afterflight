@@ -30,6 +30,10 @@ function boardRow(b) {
   ];
 }
 
+/** One sentence on what settling interrupted repairs found. Unresolved ones need a person, so they are named with why. */
+const describeRecovery = ({ recovered, released, unresolved }) =>
+  `Recovered ${recovered.length} repair(s) that landed without being recorded. Closed ${released.length} that never landed. ${unresolved.length ? `Needs a person: ${unresolved.map((u) => `${u.name} (${u.reason})`).join('; ')}.` : 'Nothing needs a person.'}`;
+
 const App = () => {
   const [snapshotText, setSnapshotText] = useState('');
   const [idMappingCsv, setIdMappingCsv] = useState('');
@@ -38,6 +42,7 @@ const App = () => {
   const [picked, setPicked] = useState([]);
   const [outcome, setOutcome] = useState();
   const [rollback, setRollback] = useState();
+  const [recovery, setRecovery] = useState();
   const [boards, setBoards] = useState();
   const [parity, setParity] = useState();
   const [queries, setQueries] = useState();
@@ -63,6 +68,7 @@ const App = () => {
     setRollback();
   });
   const apply = () => call('apply', { ...filterPayload, filterIds: picked }, (result) => { setOutcome(result); setRollback(); });
+  const recover = () => call('reconcile', {}, setRecovery);
   const undo = () => call('rollback', { runId: outcome.runId }, setRollback);
   const compareBoards = () => call('boardParity', boardPayload, setBoards);
   const compareResultSets = () => call('resultParity', filterPayload, setParity);
@@ -129,7 +135,18 @@ const App = () => {
                 <Text>{`Repaired ${outcome.done.length}, already done ${outcome.skipped.length}, ignored ${outcome.ignored.length}. Still stale: ${outcome.stillStale.join(', ') || 'none'}. Failed: ${outcome.failed.map((f) => `${f.name} (${f.message})`).join('; ') || 'none'}. Audit problems: ${outcome.auditErrors.join('; ') || 'none'}. Not verified live: ${outcome.unverified.join(', ') || 'none'}.${outcome.verifyNote ? ` ${outcome.verifyNote}` : ''}`}</Text>
               </SectionMessage>
             )}
+            {outcome?.recovery && (
+              <SectionMessage appearance={outcome.recovery.unresolved.length ? 'warning' : 'info'} title="Interrupted repairs from an earlier run were settled first">
+                <Text>{describeRecovery(outcome.recovery)}</Text>
+              </SectionMessage>
+            )}
             {outcome?.done.length > 0 && <Button onClick={undo}>Roll back this run</Button>}
+            <Button onClick={recover}>Recover interrupted repairs</Button>
+            {recovery && (
+              <SectionMessage appearance={recovery.unresolved.length ? 'warning' : 'success'} title="Interrupted repairs">
+                <Text>{recovery.recovered.length + recovery.released.length + recovery.unresolved.length ? describeRecovery(recovery) : 'No interrupted repairs found.'}</Text>
+              </SectionMessage>
+            )}
             {rollback && (
               <SectionMessage appearance={rollback.failed.length ? 'warning' : 'success'} title="Rollback">
                 <Text>{`Restored ${rollback.done.length}, already original ${rollback.skipped.length}. Left alone because changed since: ${rollback.failed.map((f) => f.name).join(', ') || 'none'}.`}</Text>

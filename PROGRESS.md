@@ -1,6 +1,6 @@
 # Afterflight progress
 
-Last updated: 2026-11-16. Source of truth for what works, what was tested, and what needs a human.
+Last updated: 2026-12-11. Source of truth for what works, what was tested, and what needs a human.
 
 ## How to read test evidence
 - **MOCKED**: `node --test` against fixtures, an in-memory Jira fake, a local fake DC server, or an in-memory KVS stand-in.
@@ -19,12 +19,16 @@ Last updated: 2026-11-16. Source of truth for what works, what was tested, and w
 
 5. **JQL edge cases and honest coverage**: `was`, `was not in`, `changed from/to` and `by` clauses are read and repaired; functions that take arguments (group, version and app functions that embed JQL) and unterminated strings are listed per filter as not analysed, counted in the report summary and named in a caveat. Tests: `jql-edge.test.js` (MOCKED).
 
+6. **Audit and rollback reliability** (backlog item 2; 2026-12-11). The KVS adapter is its own module (`src/kvs-adapter.js`, Forge APIs injected; `fixtures/fake-kvs.js` stands in for them). Interrupted repairs are now recoverable: an "attempting" entry with no later outcome is interrupted once older than two minutes (Forge stops functions at 25 s, so a younger one may still be running). `reconcileInterrupted` (`src/recovery.js`) reads the live filter: equal to the intended query means the write landed, so a `recovered` "applied" entry is recorded and rollback can see it; equal to the original means it never landed, so the operation is closed as failed; anything else is reported as unresolved and nothing is recorded. Apply and rollback settle first, apply never writes a filter whose state is unresolved, and there is a `reconcile` resolver and a "Recover interrupted repairs" button. Also fixed: when a write landed but the audit store rejected the "applied" record, the code logged "failed", contradicting the live filter and hiding the repair from rollback; it now leaves the entry open for reconciliation. Tests: `kvs-adapter.test.js`, `recovery.test.js` (MOCKED). A mutation that logs "failed" anyway is caught by the intended tests. Not solved: matching is exact, so a query Jira rewrites on save is classified unresolved (the safe direction, but it will over-report until real Jira behaviour is seen); every apply and rollback reads the whole audit log; `FAIL_IF_EXISTS` and the query result shape are assumed from Forge's documented API and have never run against Forge.
+
+7. **Route and scope table** (backlog item 5, static part; 2026-12-11). `src/route-scopes.js` records every Jira Cloud route the code calls with the scopes Atlassian's OpenAPI spec requires, looked up through the Forge MCP tool `get-api-required-scopes` on 2026-12-11. `test/route-scopes.test.js` (STATIC) fails if the code calls a route with no recorded scope, if a recorded route is no longer called, if the manifest lacks a needed scope, or if it declares one nothing needs. Result: the manifest already matched all 17 Cloud routes exactly, with `storage:app` as the only non-route scope. `GET /rest/agile/1.0/board/{id}/issue` is deprecated and not available to new apps in the spec; it appears only in `readDcBoardIssues`, which reads Data Center, while Cloud uses the enhanced `/rest/software/1.0/board/{id}/issue`. The test cannot check the table against Atlassian; that needs the lookup repeated. Whether Cloud actually accepts these calls from this app is still LIVE-untested.
+
 ## Resume here: remaining backlog, in priority order
 1. **Large snapshot and analysis limits** (evidence gathered): the Forge UI-to-backend payload limit is 500 KB, a UI-invoked function runs at most 25 s, a KVS value is at most 240 KiB. Plan: split the pasted snapshot into about 50,000-character chunks stored in KVS with a checksummed meta record; batch analysis with offset and limit and a time budget; move plans and boards blast radius out of `runAnalysis` into its own batched call.
-2. **Audit store and rollback reliability**: move the KVS adapter out of `src/index.js` into a testable module; let rollback reconcile "attempting" entries that never got an "applied" record by checking the live filter.
+2. **Audit store and rollback reliability**: done, see Completed 6. Only live verification against Forge KVS remains.
 3. **Permission-aware comparisons** (acceptance test 10): classify each missing or unexpected issue as visible to the viewing user (real mismatch) or not visible (permissions or not migrated, indistinguishable from here). Needs route evidence for bulk issue fetch and permission checks first.
 4. **Advanced Roadmaps and quick filters**: Cloud plan integrity (issue sources, exclusion rules and custom fields that point at entities missing in Cloud); quick filter comparison against an exported DC source with a runtime probe of the DC quick filter route.
-5. **Real HTTP adapter and live smoke test** for Jira Cloud with API-token auth (cannot be run from the sandbox; see B3), plus a static test that every route the code calls has its scope in `manifest.yml`.
+5. **Real HTTP adapter and live smoke test** for Jira Cloud with API-token auth (cannot be run from the sandbox; see B3), (the static scope test is done, see Completed 7).
 6. Then: `service.js` split by responsibility only if it still reads badly, a downloadable report, demo kit, Devpost write-up.
 
 ## Blockers needing a human

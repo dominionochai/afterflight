@@ -6,6 +6,7 @@ import { parseIdMapping } from './idmap.js';
 import { readBoardConfig, readBoardFilterUsage, readBoardQueries, readCloudBoardIssues } from './board-readers.js';
 import { compareBoardConfig, compareBoardIssues } from './board-parity.js';
 import { appliedRepairs } from './audit.js';
+import { foundAnything, reconcileInterrupted } from './recovery.js';
 import { mapLimit } from './concurrency.js';
 import { extractReferences } from './jql.js';
 import { compareChecks, parseJql } from './jql-check.js';
@@ -109,6 +110,9 @@ const requireAudit = (audit) => {
 };
 
 /** Wraps filter writes so each one is recorded before it happens (fail closed) and after it succeeds. */
+/** In the message of an error thrown when a write landed but its record did not. Anything that sees it must not log a contradicting "failed". */
+const LANDED_BUT_UNRECORDED = 'was updated, but recording it in the audit log failed';
+
 function auditedIo(io, audit, ctx, reports) {
   const byId = new Map(reports.map((r) => [r.filterId, r]));
   return {
@@ -121,7 +125,7 @@ function auditedIo(io, audit, ctx, reports) {
       try {
         await audit.record({ ...base, outcome: 'applied' });
       } catch (error) {
-        throw new Error(`Filter ${id} was updated, but recording it in the audit log failed (${error.message}). Check the filter and the audit log before running again.`);
+        throw new Error(`Filter ${id} ${LANDED_BUT_UNRECORDED} (${error.message}). Check the filter and the audit log before running again.`);
       }
     },
   };
@@ -130,9 +134,11 @@ function auditedIo(io, audit, ctx, reports) {
 async function recordLeftovers(audit, ctx, reports, { skipped, failed }) {
   const byId = new Map(reports.map((r) => [r.filterId, r]));
   const errors = [];
+  // A write that landed but could not be recorded is left as an open "attempting" entry on purpose: logging "failed"
+  // for it would contradict the live filter, and rollback would never see the repair. Reconciling settles it from the live query.
   const entries = [
     ...skipped.map((id) => ({ id, outcome: 'skipped' })),
-    ...failed.map((f) => ({ id: f.filterId, outcome: 'failed', message: f.message })),
+    ...failed.filter((f) => !f.message.includes(LANDED_BUT_UNRECORDED)).map((f) => ({ id: f.filterId, outcome: 'failed', message: f.message })),
   ];
   for (const { id, outcome, message } of entries) {
     const r = byId.get(id);
@@ -149,14 +155,17 @@ async function recordLeftovers(audit, ctx, reports, { skipped, failed }) {
  * Re-analyses server-side and applies only what this run proposes; JQL from the client is never trusted.
  * @param {{ snapshotText: string, filterIds: string[], requestJira: import('./cloud-reader.js').RequestJira,
  *   audit: ReturnType<typeof import('./audit.js').makeAuditLog>, actor?: string, runId?: string,
- *   idMappingCsv?: string, types?: Partial<Record<string, string>> }} input
+  *   idMappingCsv?: string, types?: Partial<Record<string, string>>, now?: () => number }} input `now` is only for tests: it decides how old an unfinished write must be to count as interrupted
  */
-export async function runApply({ snapshotText, filterIds, requestJira, audit, actor = 'unknown', runId = randomUUID(), idMappingCsv, types }) {
+export async function runApply({ snapshotText, filterIds, requestJira, audit, actor = 'unknown', runId = randomUUID(), idMappingCsv, types, now }) {
   requireAudit(audit);
+  // An earlier run may have died between logging a write and finishing it. Settle those first, and never write over a filter whose state is still unknown.
+  const recovery = await reconcileInterrupted({ audit, io: filterIo(requestJira), now });
+  const held = new Set(recovery.unresolved.map((u) => u.filterId));
   const source = parseSnapshot(snapshotText);
   const options = pairing(idMappingCsv, types);
   const { reports } = analyse(source, await loadCloud(requestJira, source), options);
-  const chosen = reports.filter((r) => needsRepair(r) && filterIds.includes(r.filterId));
+  const chosen = reports.filter((r) => needsRepair(r) && filterIds.includes(r.filterId) && !held.has(r.filterId));
   const ctx = { runId, actor, action: 'repair' };
 
   let checks;
@@ -198,6 +207,7 @@ export async function runApply({ snapshotText, filterIds, requestJira, audit, ac
     failed,
     auditErrors,
     unverified,
+    ...(foundAnything(recovery) ? { recovery } : {}),
     verifyNote,
     ignored: filterIds.filter((id) => !chosenIds.has(id)),
     stillStale: after.filter((r) => chosenIds.has(r.filterId) && staleFindings(r).length > 0).map((r) => r.name),
@@ -209,14 +219,21 @@ export async function runApply({ snapshotText, filterIds, requestJira, audit, ac
  * @param {{ requestJira: import('./cloud-reader.js').RequestJira, audit: ReturnType<typeof import('./audit.js').makeAuditLog>,
  *   runId: string, actor?: string, rollbackRunId?: string }} input
  */
-export async function runRollback({ requestJira, audit, runId, actor = 'unknown', rollbackRunId = randomUUID() }) {
+export async function runRollback({ requestJira, audit, runId, actor = 'unknown', rollbackRunId = randomUUID(), now }) {
   requireAudit(audit);
-  const reports = appliedRepairs(await audit.list(), runId);
-  if (reports.length === 0) throw new Error(`No applied repairs were found for run ${runId}. Check the run ID in the audit log.`);
+  // A repair whose completion was never recorded cannot be rolled back until it is settled, so settle first.
+  const recovery = await reconcileInterrupted({ audit, io: filterIo(requestJira), now });
+  const held = new Set(recovery.unresolved.filter((u) => u.runId === runId).map((u) => u.filterId));
+  const reports = appliedRepairs(await audit.list(), runId).filter((r) => !held.has(r.filterId));
+  if (reports.length === 0) {
+    throw new Error(held.size
+      ? `Nothing in run ${runId} could be rolled back: ${held.size} repair(s) were interrupted and the filter now holds neither query. Check them by hand.`
+      : `No applied repairs were found for run ${runId}. Check the run ID in the audit log.`);
+  }
   const ctx = { runId: rollbackRunId, actor, action: 'rollback', rollbackOf: runId };
   const result = await applyRepairs(reports, auditedIo(filterIo(requestJira), audit, ctx, reports));
   const auditErrors = await recordLeftovers(audit, ctx, reports, result);
-  return { runId: rollbackRunId, rollbackOf: runId, ...result, auditErrors };
+  return { runId: rollbackRunId, rollbackOf: runId, ...result, auditErrors, ...(foundAnything(recovery) ? { recovery } : {}) };
 }
 
 const customFieldId = (value) => (value !== undefined && /^\d+$/.test(value) ? `customfield_${value}` : value);

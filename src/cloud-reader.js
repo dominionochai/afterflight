@@ -62,10 +62,10 @@ export async function readCloudWorld(requestJira, wanted = ALL_ENTITY_TYPES) {
   if (want.has('project') || want.has('version') || want.has('component')) {
     const projects = await boundedPages(requestJira, '/rest/api/3/project/search');
     if (want.has('project')) entities.project = projects.map((p) => ({ ...nameOnly(p), key: p.key }));
-    for (const [type, suffix] of [['version', 'versions'], ['component', 'components']]) {
-      if (want.has(type)) {
-        entities[type] = (await mapLimit(projects, 5, (p) => getJson(requestJira, `/rest/api/3/project/${p.id}/${suffix}`))).flat().map(nameOnly);
-      }
+    // Each route is written out in full, so the scope test can see every route this app calls.
+    const perProject = { version: (id) => `/rest/api/3/project/${id}/versions`, component: (id) => `/rest/api/3/project/${id}/components` };
+    for (const [type, route] of Object.entries(perProject)) {
+      if (want.has(type)) entities[type] = (await mapLimit(projects, 5, (p) => getJson(requestJira, route(p.id)))).flat().map(nameOnly);
     }
   }
   const filters = await boundedPages(requestJira, '/rest/api/3/filter/search?expand=jql,owner');
