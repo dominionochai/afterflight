@@ -4,6 +4,12 @@ import ForgeReconciler, {
 } from '@forge/react';
 import { invoke } from '@forge/bridge';
 import { DEFAULT_ENTITY_TYPES } from '../entity-types.js';
+import { withBlastRadius, unreadableBoardsNote } from '../blast-radius.js';
+
+// Keep in step with CHUNK_SIZE in src/chunked-store.js: one chunk per invoke, far under the 500 KB payload limit.
+const CHUNK_SIZE = 50_000;
+const ANALYSIS_LIMIT = 100;
+const BOARD_LIMIT = 50;
 
 const TYPE_KEYS = Object.keys(DEFAULT_ENTITY_TYPES);
 const head = (labels) => ({ cells: labels.map((content) => ({ key: content, content })) });
@@ -36,6 +42,8 @@ const describeRecovery = ({ recovered, released, unresolved }) =>
 
 const App = () => {
   const [snapshotText, setSnapshotText] = useState('');
+  const [snapshotStored, setSnapshotStored] = useState(false);
+  const [progress, setProgress] = useState('');
   const [idMappingCsv, setIdMappingCsv] = useState('');
   const [types, setTypes] = useState({});
   const [analysis, setAnalysis] = useState();
@@ -50,30 +58,105 @@ const App = () => {
   const [error, setError] = useState();
 
   const overrides = Object.fromEntries(Object.entries(types).filter(([, v]) => v));
-  const filterPayload = { snapshotText, ...(idMappingCsv ? { idMappingCsv, types: overrides } : {}) };
-  const boardPayload = { snapshotText, idMappingCsv, types: overrides };
+  const filterPayload = { ...(idMappingCsv ? { idMappingCsv, types: overrides } : {}) };
+  const boardPayload = { idMappingCsv, types: overrides };
 
-  const call = async (action, payload, onResult) => {
+  // The snapshot is stored once in checksummed KVS chunks and every later step loads it server-side, so no
+  // payload ever carries the whole text. Storing again replaces the previous snapshot chunk by chunk.
+  const storeSnapshot = async () => {
+    if (!snapshotText) throw new Error('Paste the Data Center snapshot in the Inputs tab first.');
+    const chunks = [];
+    for (let i = 0; i < snapshotText.length; i += CHUNK_SIZE) chunks.push(snapshotText.slice(i, i + CHUNK_SIZE));
+    for (let i = 0; i < chunks.length; i++) {
+      setProgress(`Storing snapshot: chunk ${i + 1} of ${chunks.length}`);
+      await invoke('snapshotChunk', { index: i, chunk: chunks[i] });
+    }
+    setProgress('Storing snapshot: checksums');
+    await invoke('snapshotFinalize', { chunkCount: chunks.length, size: snapshotText.length });
+    setSnapshotStored(true);
+  };
+  const ensureSnapshot = async () => {
+    if (!snapshotStored) await storeSnapshot();
+  };
+
+  const fetchBoardUsage = async () => {
+    let offset = 0;
+    let usage = [];
+    let skipped = [];
+    setProgress('Checking board usage');
+    for (;;) {
+      const step = await invoke('boardUsage', { offset, limit: BOARD_LIMIT });
+      usage = [...usage, ...step.usage];
+      skipped = [...skipped, ...step.skipped];
+      offset = step.offset;
+      setProgress(`Checked board usage for ${offset} of ${step.boardsTotal} board(s)`);
+      if (step.done) break;
+    }
+    return { usage, skipped };
+  };
+
+  const addBlastRadius = async () => {
+    setProgress('Checking plans and boards');
+    const [planStep, board] = await Promise.all([invoke('planBlastRadius', {}), fetchBoardUsage()]);
+    setAnalysis((current) => (current
+      ? withBlastRadius(current, {
+        plans: planStep.plans,
+        plansNote: planStep.plansNote,
+        usage: board.usage,
+        boardsNote: unreadableBoardsNote(board.skipped),
+      })
+      : current));
+  };
+
+  const analyse = async () => {
+    setError();
+    setAnalysis();
+    setPicked([]);
+    setOutcome();
+    setRollback();
+    try {
+      await ensureSnapshot();
+      let runKey;
+      let offset = 0;
+      let rows = [];
+      let checkNotes = new Set();
+      for (;;) {
+        setProgress(rows.length ? `Analysed ${rows.length} filter(s)` : 'Reading Cloud');
+        const batch = await invoke('analyse', { ...filterPayload, ...(runKey ? { runKey } : {}), offset, limit: ANALYSIS_LIMIT });
+        runKey = batch.runKey;
+        rows = [...rows, ...batch.filters];
+        offset = batch.offset;
+        if (batch.checkNote) checkNotes.add(batch.checkNote);
+        setAnalysis({ ...batch, filters: rows, checkNote: [...checkNotes].join(' ') || undefined });
+        if (batch.done) break;
+      }
+      setPicked(rows.filter((f) => f.canRepair).map((f) => f.filterId));
+      await addBlastRadius();
+    } catch (e) {
+      setError(String(e?.message ?? e));
+    } finally {
+      setProgress('');
+    }
+  };
+
+  const call = async (action, payload, onResult, { needsSnapshot = false } = {}) => {
     setError();
     try {
+      if (needsSnapshot) await ensureSnapshot();
       onResult(await invoke(action, payload));
     } catch (e) {
       setError(String(e?.message ?? e));
+    } finally {
+      setProgress('');
     }
   };
-  const analyse = () => call('analyse', filterPayload, (result) => {
-    setAnalysis(result);
-    setPicked(result.filters.filter((f) => f.canRepair).map((f) => f.filterId));
-    setOutcome();
-    setRollback();
-  });
-  const apply = () => call('apply', { ...filterPayload, filterIds: picked }, (result) => { setOutcome(result); setRollback(); });
+  const apply = () => call('apply', { ...filterPayload, filterIds: picked }, (result) => { setOutcome(result); setRollback(); }, { needsSnapshot: true });
   const recover = () => call('reconcile', {}, setRecovery);
   const undo = () => call('rollback', { runId: outcome.runId }, setRollback);
-  const compareBoards = () => call('boardParity', boardPayload, setBoards);
-  const compareResultSets = () => call('resultParity', filterPayload, setParity);
+  const compareBoards = () => call('boardParity', boardPayload, setBoards, { needsSnapshot: true });
+  const compareResultSets = () => call('resultParity', filterPayload, setParity, { needsSnapshot: true });
   const checkQueries = () => call('boardQueries', {}, setQueries);
-  const makeReport = () => call('report', { ...filterPayload, ...(idMappingCsv ? boardPayload : {}) }, setReport);
+  const makeReport = () => call('report', { ...filterPayload, ...(idMappingCsv ? boardPayload : {}) }, setReport, { needsSnapshot: true });
   const queryRows = queries?.findings.map((q, i) => ({ key: `q${i}`, cells: [q.boardName, q.kind, q.name, q.jql, q.problems.join(' | ')].map((content, j) => ({ key: `c${j}`, content })) }));
   const describeResult = (c) => (c ? (c.status === 'unknown' ? `unknown: ${c.reason}` : `${c.status} (${c.cloudTotal})`) : 'no repair needed');
   const parityRows = parity?.map((p) => ({ key: p.filterId, cells: [p.name, String(p.sourceTotal), describeResult(p.asMigrated), describeResult(p.afterRepair)].map((content, j) => ({ key: `c${j}`, content })) }));
@@ -98,6 +181,7 @@ const App = () => {
     <Stack space="space.200">
       <Heading as="h2">Afterflight</Heading>
       {error && <SectionMessage appearance="error" title="Failed"><Text>{error}</Text></SectionMessage>}
+      {progress && <Text>{progress}</Text>}
       <Tabs id="afterflight-tabs">
         <TabList>
           <Tab>Inputs</Tab>
@@ -109,7 +193,7 @@ const App = () => {
         <TabPanel>
           <Stack space="space.150">
             <Text weight="bold">Data Center snapshot (JSON)</Text>
-            <TextArea value={snapshotText} isMonospaced minimumRows={6} onChange={(e) => setSnapshotText(e.target.value)} />
+            <TextArea value={snapshotText} isMonospaced minimumRows={6} onChange={(e) => { setSnapshotText(e.target.value); setSnapshotStored(false); }} />
             <Text weight="bold">JCMA ID Mapping Report (CSV). Recommended for filters, required for boards</Text>
             <TextArea value={idMappingCsv} isMonospaced minimumRows={6} onChange={(e) => setIdMappingCsv(e.target.value)} />
             <Text>Entity Type strings default to Atlassian's published names. Override one only if your report names it differently:</Text>

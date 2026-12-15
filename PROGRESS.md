@@ -1,6 +1,6 @@
 # Afterflight progress
 
-Last updated: 2026-12-11. Source of truth for what works, what was tested, and what needs a human.
+Last updated: 2026-12-15. Source of truth for what works, what was tested, and what needs a human.
 
 ## How to read test evidence
 - **MOCKED**: `node --test` against fixtures, an in-memory Jira fake, a local fake DC server, or an in-memory KVS stand-in.
@@ -8,7 +8,7 @@ Last updated: 2026-12-11. Source of truth for what works, what was tested, and w
 - **LIVE**: runs against a real Jira Cloud site, a real Data Center, or a deployed Forge app. None has been executed yet; see Blockers.
 
 ## Baseline (start of this working session)
-- 87 tests at baseline (now 103), all MOCKED or STATIC, all passing (`node --test`, Node 22).
+- 87 tests at baseline (now 132), all MOCKED or STATIC, all passing (`node --test`, Node 22).
 - No live execution of any Cloud, Data Center or Forge call from the shipped code.
 
 ## Completed
@@ -23,8 +23,10 @@ Last updated: 2026-12-11. Source of truth for what works, what was tested, and w
 
 7. **Route and scope table** (backlog item 5, static part; 2026-12-11). `src/route-scopes.js` records every Jira Cloud route the code calls with the scopes Atlassian's OpenAPI spec requires, looked up through the Forge MCP tool `get-api-required-scopes` on 2026-12-11. `test/route-scopes.test.js` (STATIC) fails if the code calls a route with no recorded scope, if a recorded route is no longer called, if the manifest lacks a needed scope, or if it declares one nothing needs. Result: the manifest already matched all 17 Cloud routes exactly, with `storage:app` as the only non-route scope. `GET /rest/agile/1.0/board/{id}/issue` is deprecated and not available to new apps in the spec; it appears only in `readDcBoardIssues`, which reads Data Center, while Cloud uses the enhanced `/rest/software/1.0/board/{id}/issue`. The test cannot check the table against Atlassian; that needs the lookup repeated. Whether Cloud actually accepts these calls from this app is still LIVE-untested.
 
+8. **Chunked snapshots, resumable analysis, and separate blast-radius steps** (backlog item 1; 2026-12-15). The UI no longer sends the snapshot in each payload (the Forge UI-to-backend limit is 500 KB): it stores the snapshot once in `snapshotChunk` calls of 50,000 characters and commits it with `snapshotFinalize`; `src/chunked-store.js` checksums every chunk (SHA-256) into a meta record written last, so an interrupted upload never looks complete, and `load` verifies every chunk before serving a byte. Analysis is resumable: `runAnalysis` takes `offset`, `limit` and a time budget (10 s inside Forge's 25 s limit), the Cloud world is read once per analysis and cached in the same chunked store under a validated `runKey`, and each later batch resumes from the cache instead of reading Cloud again (a missing, corrupt or unwritable cache costs a fresh read, never a wrong answer; the cache is removed when the last batch completes). Plans and board usage left `runAnalysis` and are their own steps — `runPlanBlastRadius` and the batched `runBoardUsage` — merged back onto the rows by the pure `withBlastRadius` in `src/blast-radius.js`, which the frontend shares. `apply` now reads back only the filters it settled (written ones once more to confirm the write, skipped ones already known to hold the proposal) and judges just those for stale references on the world it analysed against; blocked and failed filters are never read back. Behaviour change: `stillStale` no longer includes failed repairs — a failed repair is reported in `failed`, and its unchanged stale query is not read back a second time. Tests: `chunked-store.test.js`, `batched.test.js` (MOCKED; the cache behaviour and touched-only read-back are covered against the in-memory KVS and fake Jira). Not solved: the ID Mapping Report still travels whole in one payload (large CSVs will need the same chunking), the KVS slot holds one snapshot at a time (storing again replaces it), and an analysis abandoned mid-way leaves its `cloud:<runKey>` cache in KVS until the same run key is used again.
+
 ## Resume here: remaining backlog, in priority order
-1. **Large snapshot and analysis limits** (evidence gathered): the Forge UI-to-backend payload limit is 500 KB, a UI-invoked function runs at most 25 s, a KVS value is at most 240 KiB. Plan: split the pasted snapshot into about 50,000-character chunks stored in KVS with a checksummed meta record; batch analysis with offset and limit and a time budget; move plans and boards blast radius out of `runAnalysis` into its own batched call.
+1. ~~Large snapshot and analysis limits~~: done, see Completed 8. Only live verification against Forge KVS and Forge's real payload limits remains.
 2. **Audit store and rollback reliability**: done, see Completed 6. Only live verification against Forge KVS remains.
 3. **Permission-aware comparisons** (acceptance test 10): classify each missing or unexpected issue as visible to the viewing user (real mismatch) or not visible (permissions or not migrated, indistinguishable from here). Needs route evidence for bulk issue fetch and permission checks first.
 4. **Advanced Roadmaps and quick filters**: Cloud plan integrity (issue sources, exclusion rules and custom fields that point at entities missing in Cloud); quick filter comparison against an exported DC source with a runtime probe of the DC quick filter route.

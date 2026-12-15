@@ -4,7 +4,8 @@ import { source, cloud } from '../fixtures/synthetic.js';
 import { fakeJira } from '../fixtures/fake-jira.js';
 import { memoryStore, tickingClock } from '../fixtures/memory-audit-store.js';
 import { appliedRepairs, makeAuditLog } from '../src/audit.js';
-import { runApply, runRollback, runAnalysis } from '../src/service.js';
+import { runApply, runRollback, runAnalysis, runPlanBlastRadius } from '../src/service.js';
+import { withBlastRadius } from '../src/blast-radius.js';
 import { buildIntegrityReport, renderMarkdown, NOT_CHECKED } from '../src/report.js';
 
 const snapshotText = JSON.stringify(source);
@@ -83,7 +84,10 @@ test('integrity report states coverage, counts, caveats and the audit trail', as
   const audit = makeAuditLog(memoryStore(), { now: tickingClock() });
   const jira = fakeJira(cloud);
   await runApply({ snapshotText, filterIds: ['20001'], requestJira: jira.request, audit, runId: 'run-4' });
-  const analysis = await runAnalysis({ snapshotText, requestJira: jira.request });
+  const analysis = withBlastRadius(
+    await runAnalysis({ snapshotText, requestJira: jira.request }),
+    await runPlanBlastRadius({ requestJira: jira.request }),
+  );
   const boards = [
     { boardId: '8', name: 'Orphan board', status: 'board-not-mapped' },
     { boardId: '7', name: 'Big board', cloudBoardId: '70', status: 'compared', sourceTruncated: true, configFindings: [{ area: 'filter', status: 'mismatch', detail: 'x' }],

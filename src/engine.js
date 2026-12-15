@@ -82,21 +82,23 @@ export function diagnoseQuery(sourceJql, cloudJql, source, cloud, mapId) {
 }
 
 /**
+ * Pairs every source filter with its Cloud counterpart without diagnosing anything. Pairing is map work only
+ * (no JQL parsing), so it is cheap enough to run whole; the diagnosis below is the part that gets batched.
  * Filters are paired by `pairById` (the ID Mapping Report) first, then by owner email plus name.
  * `mapId(type, serverId)` gives the report's Cloud ID for any entity type.
  * @param {World} source @param {World} cloud
  * @param {{ pairById?: (sourceId: string) => string | undefined, mapId?: (type: string, serverId: string) => string | undefined }} [options]
- * A filter that cannot be paired without guessing is reported in `ambiguousPairs` and never analysed.
- * @returns {{ reports: FilterReport[], notMigrated: { id: string, name: string }[], ambiguousPairs: { id: string, name: string, candidates: string[], reason: string }[] }}
+ * A filter that cannot be paired without guessing is reported in `ambiguousPairs` and never paired.
+ * @returns {{ pairs: { source: SavedFilter, cloud: SavedFilter }[], notMigrated: { id: string, name: string }[], ambiguousPairs: { id: string, name: string, candidates: string[], reason: string }[] }}
  */
-export function analyse(source, cloud, { pairById, mapId } = {}) {
+export function pairFilters(source, cloud, { pairById, mapId } = {}) {
   const slot = (f) => `${f.ownerEmail}|${f.name}`.toLowerCase();
   const groups = (list) => list.reduce((m, f) => m.set(slot(f), [...(m.get(slot(f)) ?? []), f]), new Map());
   const cloudBySlot = groups(cloud.filters);
   const sourceBySlot = groups(source.filters);
   const byCloudId = new Map(cloud.filters.map((f) => [f.id, f]));
   const claimed = new Set();
-  const reports = [];
+  const pairs = [];
   const notMigrated = [];
   const ambiguousPairs = [];
   for (const src of source.filters) {
@@ -117,10 +119,27 @@ export function analyse(source, cloud, { pairById, mapId } = {}) {
       continue;
     }
     claimed.add(dst.id);
-    const { findings, proposed } = diagnoseQuery(src.jql, dst.jql, source, cloud, mapId);
-    reports.push({ filterId: dst.id, name: dst.name, sourceJql: src.jql, original: dst.jql, proposed, findings, notAnalysed: unsupportedConstructs(src.jql) });
+    pairs.push({ source: src, cloud: dst });
   }
-  return { reports, notMigrated, ambiguousPairs };
+  return { pairs, notMigrated, ambiguousPairs };
+}
+
+/** Diagnoses one paired filter. Pure, and the unit `runAnalysis` batches over. */
+export function diagnoseReport(pair, source, cloud, mapId) {
+  const { findings, proposed } = diagnoseQuery(pair.source.jql, pair.cloud.jql, source, cloud, mapId);
+  return { filterId: pair.cloud.id, name: pair.cloud.name, sourceJql: pair.source.jql, original: pair.cloud.jql, proposed, findings, notAnalysed: unsupportedConstructs(pair.source.jql) };
+}
+
+/**
+ * The whole analysis in one call: `pairFilters` then a diagnosis per paired filter. See `pairFilters` for the
+ * pairing rules; runAnalysis batches the same work when a site is too big for one invocation.
+ * @param {World} source @param {World} cloud
+ * @param {{ pairById?: (sourceId: string) => string | undefined, mapId?: (type: string, serverId: string) => string | undefined }} [options]
+ * @returns {{ reports: FilterReport[], notMigrated: { id: string, name: string }[], ambiguousPairs: { id: string, name: string, candidates: string[], reason: string }[] }}
+ */
+export function analyse(source, cloud, { pairById, mapId } = {}) {
+  const { pairs, notMigrated, ambiguousPairs } = pairFilters(source, cloud, { pairById, mapId });
+  return { reports: pairs.map((pair) => diagnoseReport(pair, source, cloud, mapId)), notMigrated, ambiguousPairs };
 }
 
 export const needsRepair = (report) => report.proposed !== report.original;

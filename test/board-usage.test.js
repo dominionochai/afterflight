@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { source, cloud } from '../fixtures/synthetic.js';
 import { fakeJira } from '../fixtures/fake-jira.js';
 import { readBoardFilterUsage } from '../src/board-readers.js';
-import { runAnalysis } from '../src/service.js';
+import { runAnalysis, runBoardUsage } from '../src/service.js';
+import { withBlastRadius, unreadableBoardsNote } from '../src/blast-radius.js';
 import { buildIntegrityReport } from '../src/report.js';
 
 // SYNTHETIC boards: shapes follow the documented board configuration response, ids are made up.
@@ -26,25 +27,35 @@ test('readBoardFilterUsage groups boards by filter across pages and reports unre
   assert.deepEqual(skipped.map((s) => s.id), ['73']);
 });
 
-test('each filter in the analysis lists the boards that use it', async () => {
-  const jira = fakeJira(cloud, { boards: BOARDS });
-  const { filters, boardsNote } = await runAnalysis({ snapshotText, requestJira: jira.request });
-  const boardsOf = (name) => filters.find((f) => f.name === name).boards.map((b) => b.name);
+test('board usage is its own batched step: two calls cover what analysis used to do inline', async () => {
+  const jira = fakeJira(cloud, { pageSize: 2, boards: BOARDS });
+  const analysis = await runAnalysis({ snapshotText, requestJira: jira.request });
+  assert.ok(analysis.filters.every((f) => f.boards === undefined));
+  const first = await runBoardUsage({ requestJira: jira.request, limit: 2 });
+  assert.equal(first.done, false);
+  assert.equal(first.offset, 2);
+  assert.equal(first.boardsTotal, 4);
+  const second = await runBoardUsage({ requestJira: jira.request, limit: 2, offset: first.offset });
+  assert.equal(second.done, true);
+  const merged = withBlastRadius(analysis, { usage: [...first.usage, ...second.usage] });
+  const boardsOf = (name) => merged.filters.find((f) => f.name === name).boards.map((b) => b.name);
   assert.deepEqual(boardsOf('Billing open'), ['Billing board', 'Billing kanban']);
   assert.deepEqual(boardsOf('Team work'), ['Team board']);
   assert.deepEqual(boardsOf('Points'), []);
-  assert.equal(boardsNote, undefined);
 });
 
 test('an unreadable board is named in a note instead of being dropped silently', async () => {
   const jira = fakeJira(cloud, { boards: BOARDS, brokenBoards: ['73'] });
-  const analysis = await runAnalysis({ snapshotText, requestJira: jira.request });
-  assert.match(analysis.boardsNote, /Could not read the configuration of 1 board\(s\) \(73\)/);
-  assert.ok(buildIntegrityReport({ generatedAt: 'x', analysis }).caveats.some((c) => c.startsWith('Could not read the configuration')));
+  const step = await runBoardUsage({ requestJira: jira.request });
+  assert.match(step.boardsNote, /Could not read the configuration of 1 board\(s\) \(73\)/);
+  const merged = withBlastRadius(await runAnalysis({ snapshotText, requestJira: jira.request }), step);
+  assert.ok(buildIntegrityReport({ generatedAt: 'x', analysis: merged }).caveats.some((c) => c.startsWith('Could not read the configuration')));
+  assert.equal(unreadableBoardsNote([]), undefined);
 });
 
 test('a site with no boards gives empty lists and no note', async () => {
-  const { filters, boardsNote } = await runAnalysis({ snapshotText, requestJira: fakeJira(cloud).request });
-  assert.equal(boardsNote, undefined);
-  assert.ok(filters.every((f) => f.boards.length === 0));
+  const step = await runBoardUsage({ requestJira: fakeJira(cloud).request });
+  assert.equal(step.done, true);
+  assert.deepEqual(step.usage, []);
+  assert.equal(step.boardsNote, undefined);
 });
