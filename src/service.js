@@ -1,9 +1,9 @@
-import { analyse, applyRepairs, needsRepair, openFindings, staleFindings } from './engine.js';
+import { analyse, applyRepairs, diagnoseReport, needsRepair, openFindings, pairFilters, verify } from './engine.js';
 import { ALL_ENTITY_TYPES, filterIo, getJson as cloudGetJson, readCloudWorld, readPlans, searchIssueIds } from './cloud-reader.js';
 import { compareResults } from './result-parity.js';
 import { parseSnapshot } from './snapshot.js';
 import { parseIdMapping } from './idmap.js';
-import { readBoardConfig, readBoardFilterUsage, readBoardQueries, readCloudBoardIssues } from './board-readers.js';
+import { readBoardConfig, readBoards, readBoardQueries, readCloudBoardIssues } from './board-readers.js';
 import { compareBoardConfig, compareBoardIssues } from './board-parity.js';
 import { appliedRepairs } from './audit.js';
 import { foundAnything, reconcileInterrupted } from './recovery.js';
@@ -12,6 +12,7 @@ import { extractReferences } from './jql.js';
 import { compareChecks, parseJql } from './jql-check.js';
 import { explain, explainUnanalysed } from './explain.js';
 import { DEFAULT_ENTITY_TYPES } from './entity-types.js';
+import { unreadableBoardsNote } from './blast-radius.js';
 import { randomUUID } from 'node:crypto';
 
 /** Report-first lookups. `types` overrides DEFAULT_ENTITY_TYPES for any entity type whose Entity Type string differs. */
@@ -22,6 +23,20 @@ function loadCloud(requestJira, source) {
   return readCloudWorld(requestJira, ALL_ENTITY_TYPES.filter((t) => referenced.has(t)));
 }
 
+/**
+ * One Cloud read per analysis, kept in a chunked store (see chunked-store.js) so resumed batches do not read it
+ * again. A cache that is missing, unreadable or unwritable costs a fresh read, never a wrong answer: the world
+ * is only reused when it parses as one.
+ */
+async function cachedCloudWorld(requestJira, source, cache) {
+  if (!cache) return loadCloud(requestJira, source);
+  const cached = await cache.load().then(JSON.parse).catch(() => undefined);
+  if (cached && typeof cached === 'object' && Array.isArray(cached.filters)) return cached;
+  const world = await loadCloud(requestJira, source);
+  await cache.save(JSON.stringify(world)).catch(() => undefined);
+  return world;
+}
+
 /** Atlassian's parser on each report's original and proposed JQL. @returns {Promise<Map<string, ReturnType<typeof compareChecks>>>} */
 async function checkReports(requestJira, reports) {
   if (reports.length === 0) return new Map();
@@ -30,12 +45,14 @@ async function checkReports(requestJira, reports) {
 }
 
 /** Names of applied filters whose live JQL is not what we wrote, or that Atlassian's parser now objects to. */
-async function verifyLive(requestJira, io, applied) {
+async function unverifiedRepairs(requestJira, applied, live) {
   if (applied.length === 0) return [];
-  const live = await mapLimit(applied, 5, (r) => io.readJql(r.filterId));
-  const parsed = await parseJql(requestJira, [...new Set([...applied.map((r) => r.original), ...live])]);
+  const parsed = await parseJql(requestJira, [...new Set([...applied.map((r) => r.original), ...live.values()])]);
   return applied
-    .filter((r, i) => live[i] !== r.proposed || compareChecks(parsed.get(r.original), parsed.get(live[i])).introduced.length > 0)
+    .filter((r) => {
+      const current = live.get(r.filterId);
+      return current !== r.proposed || compareChecks(parsed.get(r.original), parsed.get(current)).introduced.length > 0;
+    })
     .map((r) => r.name);
 }
 
@@ -49,45 +66,115 @@ function pairing(idMappingCsv, types) {
   };
 }
 
-async function planContext(requestJira) {
+/** Forge stops a function at 25 s; the diagnosis and board loops yield well before that so the UI can resume with the next offset. */
+const ANALYSIS_BATCH_MS = 10_000;
+const BOARD_BATCH_MS = 10_000;
+
+/**
+ * Cloud plans that use a filter as an issue source, one step of the blast radius (`withBlastRadius` merges it
+ * onto the analysis rows). Separate from analysis because the plans route is its own read: it needs a Jira
+ * Premium site and the Administer Jira permission, and failing it must not fail the analysis.
+ * @param {{ requestJira: import('./cloud-reader.js').RequestJira }} input
+ */
+export async function runPlanBlastRadius({ requestJira }) {
   try {
     return { plans: await readPlans(requestJira) };
   } catch (error) {
-    return { plansNote: `Plans were not checked (${error.message}). Reading plans needs a Jira Premium site and the Administer Jira permission.` };
+    return { plans: [], plansNote: `Plans were not checked (${error.message}). Reading plans needs a Jira Premium site and the Administer Jira permission.` };
   }
 }
 
-async function boardContext(requestJira) {
+/**
+ * Which boards sit on which filter, the other blast-radius step. One configuration read per board, so like the
+ * analysis this is batched: call again with the returned `offset` until `done`. `usage` is `[filterId, boards]`
+ * entries, safe over the bridge; a board whose configuration cannot be read is reported in `skipped`, never
+ * skipped silently. The board list itself is re-read per call (one paged route).
+ * @param {{ requestJira: import('./cloud-reader.js').RequestJira, offset?: number, limit?: number, timeBudgetMs?: number }} input
+ */
+export async function runBoardUsage({ requestJira, offset = 0, limit, timeBudgetMs = BOARD_BATCH_MS }) {
+  const getJson = (path) => cloudGetJson(requestJira, path);
   try {
-    const { usage, skipped } = await readBoardFilterUsage((path) => cloudGetJson(requestJira, path));
-    return skipped.length
-      ? { usage, boardsNote: `Could not read the configuration of ${skipped.length} board(s) (${skipped.map((s) => s.id).join(', ')}), so boards using a filter may be missing from this list.` }
-      : { usage };
+    const boards = await readBoards(getJson);
+    const start = Math.max(0, offset);
+    const last = limit === undefined ? boards.length : Math.min(boards.length, start + limit);
+    const deadline = Date.now() + timeBudgetMs;
+    const usage = new Map();
+    const skipped = [];
+    let next = start;
+    while (next < last && (limit === undefined || next === start || Date.now() < deadline)) {
+      const board = boards[next];
+      try {
+        const { filter } = await readBoardConfig(getJson, board.id);
+        usage.set(String(filter.id), [...(usage.get(String(filter.id)) ?? []), board]);
+      } catch (error) {
+        skipped.push({ id: board.id, message: error.message });
+      }
+      next++;
+    }
+    const boardsNote = unreadableBoardsNote(skipped);
+    return {
+      usage: [...usage],
+      skipped,
+      boardsTotal: boards.length,
+      offset: next,
+      done: next >= boards.length,
+      ...(boardsNote ? { boardsNote } : {}),
+    };
   } catch (error) {
-    return { boardsNote: `Boards were not checked (${error.message}).` };
+    return { usage: [], skipped: [], boardsTotal: 0, offset, done: true, boardsNote: `Boards were not checked (${error.message}).` };
   }
 }
 
-/** @param {{ snapshotText: string, requestJira: import('./cloud-reader.js').RequestJira, idMappingCsv?: string, types?: Partial<Record<string, string>> }} input */
-export async function runAnalysis({ snapshotText, requestJira, idMappingCsv, types }) {
+/**
+ * Filter analysis. The snapshot arrives from the chunked store (see index.js); the Cloud world is read once and
+ * cached in a chunked store under `runKey`, so each later batch resumes from it instead of reading Cloud again.
+ *
+ * Without `limit` every filter is analysed in one call (the report path). With `limit` the diagnosis is batched:
+ * the call analyses filters from `offset` until the batch is full or `timeBudgetMs` has run out (Forge stops a
+ * function at 25 s), and returns `done` plus the `offset` to resume from. `notMigrated` and `ambiguousPairs`
+ * come from pairing, which is cheap and deterministic, so every batch returns them complete.
+ *
+ * Plans and board usage are separate steps (`runPlanBlastRadius`, `runBoardUsage`) merged onto the rows by
+ * `withBlastRadius`, so analysis never waits on their reads.
+ *
+ * @param {{ snapshotText: string, requestJira: import('./cloud-reader.js').RequestJira, idMappingCsv?: string,
+ *   types?: Partial<Record<string, string>>, offset?: number, limit?: number, timeBudgetMs?: number,
+ *   cloudCache?: { load: () => Promise<string>, save: (value: string) => Promise<void>, remove: () => Promise<void> },
+ *   runKey?: string }} input
+ */
+export async function runAnalysis({ snapshotText, requestJira, idMappingCsv, types, offset = 0, limit, timeBudgetMs = ANALYSIS_BATCH_MS, cloudCache, runKey = randomUUID() }) {
   const source = parseSnapshot(snapshotText);
-  const { reports, notMigrated, ambiguousPairs } = analyse(source, await loadCloud(requestJira, source), pairing(idMappingCsv, types));
-  const { plans, plansNote } = await planContext(requestJira);
-  const { usage, boardsNote } = await boardContext(requestJira);
+  const cloud = await cachedCloudWorld(requestJira, source, cloudCache);
+  const options = pairing(idMappingCsv, types);
+  const { pairs, notMigrated, ambiguousPairs } = pairFilters(source, cloud, options);
+  const start = Math.max(0, offset);
+  const last = limit === undefined ? pairs.length : Math.min(pairs.length, start + limit);
+  const deadline = Date.now() + timeBudgetMs;
+  const batch = [];
+  let next = start;
+  while (next < last && (limit === undefined || batch.length === 0 || Date.now() < deadline)) {
+    batch.push(diagnoseReport(pairs[next], source, cloud, options.mapId));
+    next++;
+  }
   let checks;
   let checkNote;
   try {
-    checks = await checkReports(requestJira, reports.filter(needsRepair));
+    checks = await checkReports(requestJira, batch.filter(needsRepair));
   } catch (error) {
     checkNote = `Atlassian's JQL check did not run (${error.message}), so proposed repairs are not independently checked yet.`;
   }
+  const done = next >= pairs.length;
+  // The cache exists to carry one analysis across batches; once the last batch is analysed it is of no further use.
+  if (done && cloudCache) await cloudCache.remove().catch(() => undefined);
   return {
+    runKey,
+    total: pairs.length,
+    offset: next,
+    done,
     notMigrated,
     ambiguousPairs,
-    plansNote,
-    boardsNote,
     checkNote,
-    filters: reports.map((r) => ({
+    filters: batch.map((r) => ({
       filterId: r.filterId,
       name: r.name,
       original: r.original,
@@ -96,10 +183,6 @@ export async function runAnalysis({ snapshotText, requestJira, idMappingCsv, typ
       check: checks?.get(r.filterId),
       why: [...r.findings.map(explain).filter(Boolean), ...r.notAnalysed.map(explainUnanalysed)],
       notAnalysed: r.notAnalysed,
-      boards: (usage?.get(r.filterId) ?? []).map(({ id, name }) => ({ id, name })),
-      plans: (plans ?? [])
-        .filter((p) => p.issueSources.some((s) => s.type === 'Filter' && s.value === r.filterId))
-        .map(({ id, name, status }) => ({ id, name, status })),
       open: openFindings(r).map(({ type, was, status, meant, resolvesNowTo }) => ({ type, was, status, meant, resolvesNowTo })),
     })),
   };
@@ -153,9 +236,14 @@ async function recordLeftovers(audit, ctx, reports, { skipped, failed }) {
 
 /**
  * Re-analyses server-side and applies only what this run proposes; JQL from the client is never trusted.
+ * Afterwards only the filters this run settled are read back and judged on live state: written ones to confirm
+ * the write landed, skipped ones (already holding the proposal, read during apply) to see whether the repair
+ * still leaves stale references. Failed and blocked filters are never read back; their state is reported in
+ * `failed` and `blocked` messages. The judgement uses the world this run analysed against, and the write guard
+ * (a filter changed since analysis is never written) covers anything that changed on Cloud since.
  * @param {{ snapshotText: string, filterIds: string[], requestJira: import('./cloud-reader.js').RequestJira,
  *   audit: ReturnType<typeof import('./audit.js').makeAuditLog>, actor?: string, runId?: string,
-  *   idMappingCsv?: string, types?: Partial<Record<string, string>>, now?: () => number }} input `now` is only for tests: it decides how old an unfinished write must be to count as interrupted
+ *   idMappingCsv?: string, types?: Partial<Record<string, string>>, now?: () => number }} input `now` is only for tests: it decides how old an unfinished write must be to count as interrupted
  */
 export async function runApply({ snapshotText, filterIds, requestJira, audit, actor = 'unknown', runId = randomUUID(), idMappingCsv, types, now }) {
   requireAudit(audit);
@@ -164,7 +252,8 @@ export async function runApply({ snapshotText, filterIds, requestJira, audit, ac
   const held = new Set(recovery.unresolved.map((u) => u.filterId));
   const source = parseSnapshot(snapshotText);
   const options = pairing(idMappingCsv, types);
-  const { reports } = analyse(source, await loadCloud(requestJira, source), options);
+  const cloud = await loadCloud(requestJira, source);
+  const { reports } = analyse(source, cloud, options);
   const chosen = reports.filter((r) => needsRepair(r) && filterIds.includes(r.filterId) && !held.has(r.filterId));
   const ctx = { runId, actor, action: 'repair' };
 
@@ -191,15 +280,22 @@ export async function runApply({ snapshotText, filterIds, requestJira, audit, ac
   const failed = [...result.failed, ...blocked];
   const auditErrors = await recordLeftovers(audit, ctx, chosen, { skipped: result.skipped, failed });
 
+  const written = allowed.filter((r) => result.done.includes(r.filterId));
+  const settled = [...written, ...allowed.filter((r) => result.skipped.includes(r.filterId))];
   let unverified = [];
   let verifyNote;
+  let stillStale = [];
   try {
-    unverified = await verifyLive(requestJira, io, allowed.filter((r) => result.done.includes(r.filterId)));
+    // Read back only the written filters; skipped ones were read during apply and already hold the proposal.
+    const live = new Map(await mapLimit(written, 5, async (r) => [r.filterId, await io.readJql(r.filterId)]));
+    unverified = await unverifiedRepairs(requestJira, written, live);
+    stillStale = settled
+      .filter((r) => verify({ ...r, proposed: live.get(r.filterId) ?? r.proposed }, source, cloud, options.mapId).hasStaleReferences)
+      .map((r) => r.name);
   } catch (error) {
     verifyNote = `Live verification did not run (${error.message}).`;
   }
   const chosenIds = new Set(chosen.map((r) => r.filterId));
-  const after = analyse(source, await loadCloud(requestJira, source), options).reports;
   return {
     runId,
     done: result.done,
@@ -210,7 +306,7 @@ export async function runApply({ snapshotText, filterIds, requestJira, audit, ac
     ...(foundAnything(recovery) ? { recovery } : {}),
     verifyNote,
     ignored: filterIds.filter((id) => !chosenIds.has(id)),
-    stillStale: after.filter((r) => chosenIds.has(r.filterId) && staleFindings(r).length > 0).map((r) => r.name),
+    stillStale,
   };
 }
 

@@ -26,5 +26,11 @@ export function makeKvsStores({ kvs, WhereConditions }) {
       put: (key, value) => kvs.set(key, value, { keyPolicy: 'FAIL_IF_EXISTS' }),
       list: listByPrefix,
     },
+    /** Plain get/set/delete over Forge KVS for chunked values (see chunked-store.js); overwrites are allowed. */
+    valueStore: {
+      get: (key) => kvs.get(key),
+      set: (key, value) => kvs.set(key, value),
+      delete: (key) => kvs.delete(key),
+    },
   };
 }
